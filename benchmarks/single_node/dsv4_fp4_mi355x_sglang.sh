@@ -18,7 +18,11 @@ if [[ -n "$SLURM_JOB_ID" ]]; then
   echo "JOB $SLURM_JOB_ID running on $SLURMD_NODENAME"
 fi
 
-hf download "$MODEL"
+if [[ -d "$MODEL" ]]; then
+    echo "Using local model directory: $MODEL"
+else
+    hf download "$MODEL"
+fi
 
 # sglang ships in the image at the SHA encoded in the image tag (built
 # from the amd/deepseek_v4 branch in sgl-project/sglang). To bump sglang,
@@ -33,8 +37,13 @@ hf download "$MODEL"
 # DSv4 model class (python/sglang/srt/models/deepseek_v4.py).
 python3 << PYEOF
 import json
+import os
 from huggingface_hub import hf_hub_download
-path = hf_hub_download(repo_id="$MODEL", filename="config.json")
+model = "$MODEL"
+if os.path.isdir(model):
+    path = os.path.join(model, "config.json")
+else:
+    path = hf_hub_download(repo_id=model, filename="config.json")
 with open(path) as f:
     config = json.load(f)
 if config.get("model_type") == "deepseek_v4":
@@ -80,6 +89,20 @@ export SGLANG_OPT_USE_TRITON_SWA_PREPARE=true
 
 SERVER_LOG=/workspace/server.log
 PORT=${PORT:-8888}
+SERVER_PID=""
+
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
+    stop_gpu_monitor || true
+    if [[ -n "${SERVER_PID:-}" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
+        kill "$SERVER_PID" 2>/dev/null || true
+        wait "$SERVER_PID" 2>/dev/null || true
+    fi
+    exit "$status"
+}
+
+trap cleanup EXIT INT TERM
 
 EVAL_CONTEXT_ARGS=""
 if [ "${EVAL_ONLY}" = "true" ]; then
@@ -137,14 +160,17 @@ run_benchmark_serving \
     --num-prompts "$((CONC * 10))" \
     --max-concurrency "$CONC" \
     --result-filename "$RESULT_FILENAME" \
-    --result-dir /workspace/
+    --result-dir /workspace/ \
+    --trust-remote-code \
+    --server-pid "$SERVER_PID"
+
+BENCHMARK_STATUS=$?
 
 # After throughput, run evaluation only if RUN_EVAL is true
-if [ "${RUN_EVAL}" = "true" ]; then
+if [ "$BENCHMARK_STATUS" -eq 0 ] && [ "${RUN_EVAL}" = "true" ]; then
     run_eval --framework lm-eval --port "$PORT"
     append_lm_eval_summary
 fi
 
-# Stop GPU monitoring
-stop_gpu_monitor
 set +x
+exit "$BENCHMARK_STATUS"
